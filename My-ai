@@ -1,0 +1,127 @@
+import os
+import time
+import logging
+from datetime import datetime
+from flask import Flask, request, jsonify
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("my-ai")
+
+app = Flask(__name__)
+
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "Ты дружелюбный и полезный AI-ассистент проекта My-ai. Отвечай чётко и по делу.",
+)
+MAX_HISTORY = int(os.getenv("MAX_HISTORY", "20"))
+START_TIME = time.time()
+
+# Хранилище истории в памяти: {user_id: [{"role": ..., "content": ..., "ts": ...}]}
+conversations: dict[str, list[dict]] = {}
+
+
+def get_history(user_id: str) -> list[dict]:
+    if user_id not in conversations:
+        conversations[user_id] = [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT,
+                "ts": datetime.utcnow().isoformat(),
+            }
+        ]
+    return conversations[user_id]
+
+
+def trim_history(history: list[dict]) -> None:
+    if len(history) <= 1 + MAX_HISTORY:
+        return
+    system_msg = history[0]
+    recent = history[-MAX_HISTORY:]
+    history[:] = [system_msg] + recent
+
+
+def generate_reply(user_id: str, user_message: str) -> str:
+    history = get_history(user_id)
+    history.append(
+        {
+            "role": "user",
+            "content": user_message,
+            "ts": datetime.utcnow().isoformat(),
+        }
+    )
+    trim_history(history)
+
+    # Здесь позже можно подключить реальный API нейросети
+    msg_count = sum(1 for m in history if m["role"] == "user")
+    reply = (
+        f"[{user_id} | сообщ. #{msg_count}] Получил: «{user_message}». "
+        f"В контексте сейчас {len(history) - 1} сообщений."
+    )
+
+    history.append(
+        {
+            "role": "assistant",
+            "content": reply,
+            "ts": datetime.utcnow().isoformat(),
+        }
+    )
+    trim_history(history)
+    return reply
+
+
+@app.route("/", methods=["GET"])
+def index():
+    return jsonify(
+        {
+            "service": "My-ai",
+            "status": "running",
+            "endpoints": ["/health", "/chat", "/history/<user_id>", "/reset/<user_id>"],
+        }
+    )
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    uptime_sec = int(time.time() - START_TIME)
+    return jsonify(
+        {
+            "status": "ok",
+            "uptime_seconds": uptime_sec,
+            "active_users": len(conversations),
+        }
+    )
+
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    data = request.get_json(silent=True) or {}
+    user_id = str(data.get("user_id") or "default").strip()
+    user_msg = str(data.get("message") or "").strip()
+
+    if not user_msg:
+        return jsonify({"error": "Поле 'message' не должно быть пустым"}), 400
+
+    logger.info("Запрос от %s: %s", user_id, user_msg)
+    reply = generate_reply(user_id, user_msg)
+    return jsonify({"user_id": user_id, "reply": reply})
+
+
+@app.route("/history/<user_id>", methods=["GET"])
+def get_user_history(user_id: str):
+    history = get_history(user_id)
+    return jsonify({"user_id": user_id, "messages": history})
+
+
+@app.route("/reset/<user_id>", methods=["POST"])
+def reset_user_history(user_id: str):
+    conversations.pop(user_id, None)
+    get_history(user_id)
+    return jsonify({"user_id": user_id, "status": "history cleared"})
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=False)
